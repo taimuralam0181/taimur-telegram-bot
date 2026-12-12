@@ -136,7 +136,7 @@ function getDhakaNowStr() {
 
 function getUserState(chatId) {
   const key = String(chatId);
-  if (!DB.states[key]) DB.states[key] = { mode: "brain", vat: "0" };
+  if (!DB.states[key]) DB.states[key] = { mode: "brain", vat: "0", sfType: "menu" };
   return DB.states[key];
 }
 
@@ -233,10 +233,16 @@ function getMainMenuKeyboard() {
   };
 }
 
-function getVatKeyboard(currentVat) {
-  const v = String(currentVat || "0");
+function getSyncFoodKeyboard(st) {
+  const v = String(st?.vat || "0");
+  const t = String(st?.sfType || "menu");
   return {
     inline_keyboard: [
+      [
+        { text: (t === "menu" ? "✅ " : "") + "📋 Menu", callback_data: "sf_type_menu" },
+        { text: (t === "inventory" ? "✅ " : "") + "📦 Inventory", callback_data: "sf_type_inventory" },
+        { text: (t === "recipes" ? "✅ " : "") + "🧪 Recipes", callback_data: "sf_type_recipes" }
+      ],
       [
         { text: (v === "0" ? "✅ " : "") + "0% VAT", callback_data: "vat_0" },
         { text: (v === "5" ? "✅ " : "") + "5% VAT", callback_data: "vat_5" },
@@ -345,27 +351,133 @@ Return ONLY valid JSON:
   return sendMsg(chatId, parsed.reply || raw, getMainMenuKeyboard());
 }
 
-// -------------------- PHOTO & VOICE HANDLERS --------------------
+// -------------------- SYNCFOOD PROMPT & BATCHING (MULTI-PHOTO + PDF) --------------------
+const sfPhotoQueue = {};
+const sfPhotoTimers = {};
+
+function buildSyncFoodPrompt(convType, vat, pageCountText) {
+  const cols = SCHEMAS[convType] || SCHEMAS.menu;
+  if (convType === "inventory") {
+    return `Extract EVERY inventory/stock item from ${pageCountText} into exact SyncFood Inventory CSV format.
+Header MUST be: ${cols.join(",")}
+Rules: Put item name in 'item', unit in 'unit' (kg, g, l, ml, pcs), numeric qty in 'qty_on_hand' (default 0 if missing), numeric cost in 'unit_cost' (default 0 if missing), 'reorder_level' (default 5), 'category'. Deduplicate identical items. Output ONLY raw CSV without markdown.`;
+  }
+  if (convType === "recipes") {
+    return `Extract EVERY menu recipe/ingredient mapping from ${pageCountText} into exact SyncFood Recipes CSV format.
+Header MUST be: ${cols.join(",")}
+Rules: Put dish name in 'menu_item', ingredient in 'ingredient', numeric quantity in 'qty', unit in 'unit', portion in 'portion' (default Regular). Output ONLY raw CSV without markdown.`;
+  }
+  return `Extract EVERY unique menu item, category, and price from ${pageCountText} into exact SyncFood 17-column CSV format.
+Header MUST be: ${cols.join(",")}
+Rules:
+- Put category in 'category', item name in 'item', numeric base price in 'price'.
+- Set code like SF-001, SF-002...; tax_percent=${vat || "0"}; tax_inclusive=no; sc_exempt=no; discount_exempt=no; active=yes; type=single (or combo for combos).
+- For multiple sizes (e.g. 9"/12" or Regular/Large), put base price in 'price' and '9"=390|12"=510' in 'portions'.
+- Put 1,2,3... in 'sort_order'. Deduplicate repeated items.
+- Output ONLY raw CSV without markdown or explanations.`;
+}
+
+async function processSyncFoodBatch(chatId) {
+  const uid = String(chatId);
+  const queue = sfPhotoQueue[uid] || [];
+  sfPhotoQueue[uid] = [];
+  if (!queue.length) return;
+
+  const st = getUserState(chatId);
+  const convType = st.sfType || "menu";
+  await sendMsg(chatId, `⏳ ${queue.length}টি ছবি বিশ্লেষণ করে SyncFood (${convType.toUpperCase()}) CSV বানানো হচ্ছে...`);
+
+  try {
+    const parts = [{ text: buildSyncFoodPrompt(convType, st.vat, `these ${queue.length} menu image(s)`) }];
+    for (const item of queue) {
+      const file = await downloadTgFile(item.fileId);
+      if (file) parts.push({ inline_data: { mime_type: item.mime || "image/jpeg", data: file.base64 } });
+    }
+    const csv = await callGemini(parts);
+    const cleanCsv = csv.replace(/```csv|```/gi, "").trim();
+    const rowCount = Math.max(0, cleanCsv.split(/\r?\n/).filter((l) => l.trim()).length - 1);
+    if (rowCount <= 0) {
+      return sendMsg(chatId, "⚠️ ছবি থেকে কোনো আইটেম পাওয়া যায়নি। পরিষ্কার ছবি দিয়ে আবার চেষ্টা করুন।", getSyncFoodKeyboard(st));
+    }
+    return sendCsvDocument(
+      chatId,
+      `syncfood_${convType}_${Date.now()}.csv`,
+      cleanCsv,
+      `✅ ${queue.length}টি ছবি থেকে ${rowCount}টি আইটেমের SyncFood ${convType.toUpperCase()} CSV তৈরি!`
+    );
+  } catch (e) {
+    return sendMsg(chatId, `❌ CSV বানাতে সমস্যা হয়েছে: ${e.message}`, getSyncFoodKeyboard(st));
+  }
+}
+
+async function handleDocument(chatId, msg) {
+  const doc = msg.document;
+  if (!doc) return;
+  const mime = String(doc.mime_type || "").toLowerCase();
+  const fname = String(doc.file_name || "").toLowerCase();
+  const isPdf = mime === "application/pdf" || fname.endsWith(".pdf");
+  const isImg = mime.startsWith("image/");
+  if (!isPdf && !isImg) {
+    return sendMsg(chatId, "⚠️ শুধু **PDF ফাইল** অথবা **ছবি** পাঠান।");
+  }
+  if (doc.file_size && doc.file_size > 19 * 1024 * 1024) {
+    return sendMsg(chatId, "⚠️ ফাইলটি ১৯ MB-এর বেশি। অনুগ্রহ করে ছোট PDF বা কয়েকটি ছবি করে পাঠান।");
+  }
+
+  const st = getUserState(chatId);
+  if (isImg && st.mode === "syncfood") {
+    const uid = String(chatId);
+    if (!sfPhotoQueue[uid]) sfPhotoQueue[uid] = [];
+    sfPhotoQueue[uid].push({ fileId: doc.file_id, mime });
+    clearTimeout(sfPhotoTimers[uid]);
+    sfPhotoTimers[uid] = setTimeout(() => processSyncFoodBatch(chatId), 3000);
+    return;
+  }
+
+  const convType = st.sfType || "menu";
+  await sendMsg(chatId, `⏳ PDF ফাইলটি (${doc.file_name || "menu.pdf"}) পড়ে SyncFood ${convType.toUpperCase()} CSV বানানো হচ্ছে...`);
+  try {
+    const file = await downloadTgFile(doc.file_id);
+    if (!file) return sendMsg(chatId, "❌ PDF ডাউনলোড করা যায়নি।");
+    const prompt = buildSyncFoodPrompt(convType, st.vat, "this complete PDF document (all pages)");
+    const csv = await callGemini([
+      { text: prompt },
+      { inline_data: { mime_type: isPdf ? "application/pdf" : mime, data: file.base64 } }
+    ]);
+    const cleanCsv = csv.replace(/```csv|```/gi, "").trim();
+    const rowCount = Math.max(0, cleanCsv.split(/\r?\n/).filter((l) => l.trim()).length - 1);
+    if (rowCount <= 0) {
+      return sendMsg(chatId, "⚠️ PDF থেকে কোনো আইটেম পাওয়া যায়নি।", getSyncFoodKeyboard(st));
+    }
+    return sendCsvDocument(
+      chatId,
+      `syncfood_${convType}_${Date.now()}.csv`,
+      cleanCsv,
+      `✅ PDF থেকে ${rowCount}টি আইটেমের SyncFood ${convType.toUpperCase()} CSV তৈরি!`
+    );
+  } catch (e) {
+    return sendMsg(chatId, `❌ PDF প্রসেস করতে সমস্যা হয়েছে: ${e.message}`, getSyncFoodKeyboard(st));
+  }
+}
+
 async function handlePhoto(chatId, msg) {
   const st = getUserState(chatId);
   const photo = msg.photo[msg.photo.length - 1];
-  const file = await downloadTgFile(photo.file_id);
-  if (!file) return sendMsg(chatId, "❌ ছবি ডাউনলোড করা যায়নি।");
 
   if (st.mode === "syncfood") {
-    await sendMsg(chatId, "⏳ মেনু ছবি পড়ে SyncFood CSV বানানো হচ্ছে...");
-    const prompt = `Extract all menu items, categories, and prices from this image.
-Apply tax_percent: ${st.vat || "0"}.
-Return ONLY raw CSV with these exact headers:
-${SCHEMAS.menu.join(",")}`;
-    const csv = await callGemini([
-      { text: prompt },
-      { inline_data: { mime_type: "image/jpeg", data: file.base64 } }
-    ]);
-    const cleanCsv = csv.replace(/```csv|```/g, "").trim();
-    return sendCsvDocument(chatId, `syncfood_menu_${Date.now()}.csv`, cleanCsv, "✅ আপনার SyncFood Menu CSV তৈরি!");
+    const uid = String(chatId);
+    if (!sfPhotoQueue[uid]) sfPhotoQueue[uid] = [];
+    sfPhotoQueue[uid].push({ fileId: photo.file_id, mime: "image/jpeg" });
+    clearTimeout(sfPhotoTimers[uid]);
+    if (sfPhotoQueue[uid].length === 1) {
+      await sendMsg(chatId, "📥 ছবি রিসিভ হয়েছে! আরও ছবি থাকলে পাঠাতে থাকুন—৩ সেকেন্ড পর সবগুলো একসাথে CSV বানানো হবে।");
+    }
+    sfPhotoTimers[uid] = setTimeout(() => processSyncFoodBatch(chatId), 3000);
+    return;
   }
 
+  const file = await downloadTgFile(photo.file_id);
+  if (!file) return sendMsg(chatId, "❌ ছবি ডাউনলোড করা যায়নি।");
   await sendMsg(chatId, "🔍 রিসিট/কার্ড স্ক্যান করা হচ্ছে...");
   const scanPrompt = `Inspect this image (receipt, bill, or visiting card). Extract key details (total cost, items, or name/phone/company) concisely in Bengali.`;
   const summary = await callGemini([
@@ -407,13 +519,32 @@ async function handleCallback(cb) {
   }
   if (data === "mode_syncfood") {
     st.mode = "syncfood";
+    if (!st.sfType) st.sfType = "menu";
     setUserState(chatId, st);
-    return sendMsg(chatId, "🍽️ *SyncFood মোড চালু!*\nএখন মেনুর ছবি পাঠান, অথবা নিচে VAT সেট করুন:", getVatKeyboard(st.vat));
+    return sendMsg(
+      chatId,
+      `🍽️ *SyncFood Converter চালু!*\nধরন: *${st.sfType.toUpperCase()}* | VAT: *${st.vat || "0"}%*\n\nএখন **১টি বা একসাথে অনেকগুলো ছবি** অথবা **PDF ফাইল** পাঠান:`,
+      getSyncFoodKeyboard(st)
+    );
+  }
+  if (data.startsWith("sf_type_")) {
+    st.mode = "syncfood";
+    st.sfType = data.replace("sf_type_", "");
+    setUserState(chatId, st);
+    return sendMsg(
+      chatId,
+      `✅ সিলেক্ট হয়েছে: *${st.sfType.toUpperCase()}* (VAT: *${st.vat || "0"}%*)\nএখন ছবি (১ বা একাধিক) অথবা PDF ফাইল পাঠান:`,
+      getSyncFoodKeyboard(st)
+    );
   }
   if (data.startsWith("vat_")) {
     st.vat = data.replace("vat_", "");
     setUserState(chatId, st);
-    return sendMsg(chatId, `✅ VAT সেট হয়েছে: *${st.vat}%*\nএখন মেনুর ছবি পাঠান।`, getVatKeyboard(st.vat));
+    return sendMsg(
+      chatId,
+      `✅ VAT সেট হয়েছে: *${st.vat}%* (${(st.sfType || "menu").toUpperCase()})\nএখন ছবি বা PDF ফাইল পাঠান:`,
+      getSyncFoodKeyboard(st)
+    );
   }
   if (data === "mode_client") {
     st.mode = "client";
@@ -483,6 +614,7 @@ async function handleUpdate(upd) {
       return sendMsg(chatId, "🤖 *Taimur Soft Tech বট মেনু:*", getMainMenuKeyboard());
     }
     if (msg.photo) return await handlePhoto(chatId, msg);
+    if (msg.document) return await handleDocument(chatId, msg);
     if (msg.voice || msg.audio) return await handleVoice(chatId, msg);
 
     const st = getUserState(chatId);
